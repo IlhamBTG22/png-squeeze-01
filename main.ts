@@ -15,9 +15,11 @@
 //      and lowest byte entropy; palette forms with fewer choices) and
 //      weigh every result with a level-6 deflate, counting PLTE/tRNS
 //      chunk bytes in the weight.
-//   5. For the best forms, also build a brute-force filtering: every row
-//      tries all five filters and keeps the one whose trial deflates
-//      smallest after the bytes written before it.
+//   5. For the channel form, also build two brute-force filterings: a
+//      per-row one (every row tries all five filters and keeps the one
+//      whose trial deflates smallest after the bytes written before
+//      it) and a block one (one filter per block of rows, chosen by
+//      deflating the whole block the same way).
 //   6. Deflate the best filtered streams again at level 9 (a few fixed
 //      zlib settings) and keep the smallest stream overall.
 // Everything is a fixed set of trials: no clock, no randomness, so two runs
@@ -454,14 +456,53 @@ function entropyReward(row, histogram) {
 // cost real bytes in the level-9 stream.
 const BRUTE_SETTINGS = { level: 9, memLevel: 9 };
 const BRUTE_CONTEXT = 32768;
+// Rows per block in the block brute force below.
+const BLOCK_ROWS = 16;
 
 // The raw scanline data of a form: each row behind its filter byte.
-// `choice` is a fixed filter type 0..4, or one of the per-row heuristics
-// 'minsum', 'pairs', 'entropy' or 'brute' (the lower filter type wins a
-// tie).
+// `choice` is a fixed filter type 0..4, or one of 'minsum', 'pairs',
+// 'entropy', 'brute' (per-row brute force) or 'block' (one filter per
+// block of rows, brute-forced). The lower filter type wins a tie.
 function buildRaw(samples, width, height, bpp, choice) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
+  if (choice === 'block') {
+    // Block brute force: one filter for a whole block of rows, chosen by
+    // deflating the block's bytes (filter bytes included) with the raw
+    // written before the block as the dictionary. A uniform filter over
+    // a block keeps the stream's byte distribution and LZ matches
+    // consistent in a way a per-row patchwork does not, and the block is
+    // large enough that the trial's Huffman overhead is amortised the
+    // way the real stream's is.
+    const blockTrial = new Uint8Array(BLOCK_ROWS * (stride + 1));
+    const blockBest = new Uint8Array(BLOCK_ROWS * (stride + 1));
+    for (let y0 = 0; y0 < height; y0 += BLOCK_ROWS) {
+      const rows = Math.min(BLOCK_ROWS, height - y0);
+      const at = y0 * (stride + 1);
+      const context = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
+      let bestCost = Infinity;
+      for (let t = 0; t < 5; t++) {
+        for (let y = y0; y < y0 + rows; y++) {
+          const cur = samples.subarray(y * stride, (y + 1) * stride);
+          const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+          const o = (y - y0) * (stride + 1);
+          blockTrial[o] = t;
+          filterRow(t, cur, prev, bpp, blockTrial.subarray(o + 1, o + 1 + stride));
+        }
+        const trialBytes = blockTrial.subarray(0, rows * (stride + 1));
+        const cost = deflateSync(
+          trialBytes,
+          context.length === 0 ? BRUTE_SETTINGS : { ...BRUTE_SETTINGS, dictionary: context },
+        ).length;
+        if (cost < bestCost) {
+          bestCost = cost;
+          blockBest.set(trialBytes);
+        }
+      }
+      raw.set(blockBest.subarray(0, rows * (stride + 1)), at);
+    }
+    return raw;
+  }
   const trials = Array.from({ length: 5 }, () => new Uint8Array(stride));
   const bruteTrial = new Uint8Array(stride + 1);
   const pairSeen = new Uint32Array(65536);
@@ -518,7 +559,7 @@ function buildRaw(samples, width, height, bpp, choice) {
 
 // ---------------------------------------------------------------------------
 // The squeeze: screen every (form, filter choice) at deflate level 6, add
-// a brute-force filtering of the best forms, then re-deflate the best raw
+// brute-force filterings of the channel form, then re-deflate the best raw
 // streams at level 9 under a few fixed zlib settings and keep the
 // smallest stream overall.
 // ---------------------------------------------------------------------------
@@ -545,8 +586,9 @@ const CHOICES_BY_KIND = {
   channel: [0, 1, 2, 4, 'minsum', 'pairs', 'entropy'],
 };
 // How many screened streams reach the final, and how many distinct forms
-// among them also get a brute-force filtering. Three finalists suffice:
-// the level-9 brute trials cost more than the level-6 ones did, and the
+// among them also get a per-row brute-force filtering (only the channel
+// form is eligible, so at most one). Three finalists suffice: the
+// level-9 brute trials cost more than the level-6 ones did, and the
 // fourth finalist's extra level-9 deflate pays for them.
 const FINALIST_COUNT = 3;
 const BRUTE_FORMS = 2;
@@ -568,26 +610,37 @@ function squeeze(rgba, width, height) {
     finalists.sort((a, b) => a.weight - b.weight);
     if (finalists.length > FINALIST_COUNT) finalists.pop();
   };
-  for (const form of formsFor(rgba)) {
+  const forms = formsFor(rgba);
+  for (const form of forms) {
     for (const choice of CHOICES_BY_KIND[form.kind]) {
       const raw = buildRaw(form.samples, width, height, form.bpp, choice);
       offer(form, raw, deflateSync(raw, SCREEN_SETTINGS));
     }
   }
 
-  // Brute force: the best distinct forms among the finalists also get a
-  // brute-force filtering, weighed the same way. A count-ordered palette
-  // is skipped: its indices jump between unrelated colours, so a per-row
-  // filter choice on them does not pay for its trials (the luminance
-  // ordering, whose neighbours are close, is brute-forced instead).
+  // Brute force: the channel form among the finalists also gets a
+  // per-row brute-force filtering, weighed the same way. Palette forms
+  // are skipped: their per-row brute-force filterings never won the
+  // final (the count ordering's indices jump between unrelated
+  // colours, and the luminance ordering's choices still lose once the
+  // PLTE bytes are counted), so the trials are spent on the channel
+  // form instead.
   const bruteForms = [];
   for (const f of finalists) {
-    if (f.form.kind === 'palette-count') continue;
+    if (f.form.kind !== 'channel') continue;
     if (!bruteForms.includes(f.form)) bruteForms.push(f.form);
     if (bruteForms.length === BRUTE_FORMS) break;
   }
   for (const form of bruteForms) {
     const raw = buildRaw(form.samples, width, height, form.bpp, 'brute');
+    offer(form, raw, deflateSync(raw, SCREEN_SETTINGS));
+  }
+
+  // The channel form also gets a block-brute filtering (one filter per
+  // block of rows), weighed the same way.
+  for (const form of forms) {
+    if (form.kind !== 'channel') continue;
+    const raw = buildRaw(form.samples, width, height, form.bpp, 'block');
     offer(form, raw, deflateSync(raw, SCREEN_SETTINGS));
   }
 
