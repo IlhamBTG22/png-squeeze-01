@@ -447,11 +447,12 @@ function entropyReward(row, histogram) {
 }
 
 // The brute-force choice's trial settings: a quick deflate of one row
-// (filter byte included) after the bytes already written, which stand in
-// for the dictionary the real stream will have at that point. Level 6
-// weighs the trials the way the screen weighs whole streams, and at one
-// row a trial it costs no more than a lower level.
-const BRUTE_SETTINGS = { level: 6, memLevel: 9 };
+// (filter byte included) after the bytes written before it, which stand
+// in for the dictionary the real stream will have at that point. The
+// trials run at level 9, the level the final stream uses: at level 6
+// the proxy mis-ranks a few rows in a hundred, and those rows' filters
+// cost real bytes in the level-9 stream.
+const BRUTE_SETTINGS = { level: 9, memLevel: 9 };
 const BRUTE_CONTEXT = 32768;
 
 // The raw scanline data of a form: each row behind its filter byte.
@@ -529,10 +530,10 @@ const FINAL_SETTINGS = [
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
 ];
 // Which final settings each finalist (by screen rank) is re-deflated
-// under: the best gets every setting, the next two the plain and the
-// filtered strategy (the two that win in practice), the rest the plain
+// under: the best gets every setting, the runner-up the plain and the
+// filtered strategy (the two that win in practice), the last the plain
 // one. Indices into FINAL_SETTINGS.
-const FINAL_PLAN = [[0, 1, 2], [0, 2], [0, 2], [0]];
+const FINAL_PLAN = [[0, 1, 2], [0, 2], [0]];
 // Fixed filter 3 (Average) is left to the per-row choices, which can
 // still pick it row by row; as a whole-image fixed choice it does not
 // earn its screening deflate. Palette forms are screened with fewer
@@ -544,8 +545,10 @@ const CHOICES_BY_KIND = {
   channel: [0, 1, 2, 4, 'minsum', 'pairs', 'entropy'],
 };
 // How many screened streams reach the final, and how many distinct forms
-// among them also get a brute-force filtering.
-const FINALIST_COUNT = 4;
+// among them also get a brute-force filtering. Three finalists suffice:
+// the level-9 brute trials cost more than the level-6 ones did, and the
+// fourth finalist's extra level-9 deflate pays for them.
+const FINALIST_COUNT = 3;
 const BRUTE_FORMS = 2;
 
 // Bytes a form's PLTE/tRNS chunks add around the IDAT stream (12 bytes of
