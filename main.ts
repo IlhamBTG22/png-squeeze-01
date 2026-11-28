@@ -26,11 +26,12 @@
 //   7. Also deflate the winning raw stream with an optimal-parse
 //      deflate of our own (hash-chain match finding keeping the
 //      non-dominated matches per position, a dynamic-programming parse
-//      priced by Huffman code lengths and re-priced once from its own
-//      result, and dynamic-Huffman blocks) and keep it when it is
-//      smaller. Large raws that already compress below 1.25% skip this
-//      step: there the parse gains least and the search is the entry's
-//      main cost.
+//      priced by Huffman code lengths, then re-priced block by block
+//      from its own result and parsed again — a third and fourth time
+//      on smaller raws, while the gains pay for the passes — and
+//      dynamic-Huffman blocks) and keep it when it is smaller. Large
+//      raws that already compress below 1.25% skip this step: there
+//      the parse gains least and the search is the entry's main cost.
 // Everything is a fixed set of trials: no clock, no randomness, so two runs
 // write identical bytes.
 
@@ -492,7 +493,9 @@ function buildRaw(samples, width, height, bpp, choice) {
       const at = y0 * (stride + 1);
       const context = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
       let bestCost = Infinity;
-      for (let t = 0; t < 5; t++) {
+      // Filter 3 (Average) is not tried for a whole block: it does not
+      // win blocks, and its trial deflate is spent on the parse below.
+      for (const t of [0, 1, 2, 4]) {
         for (let y = y0; y < y0 + rows; y++) {
           const cur = samples.subarray(y * stride, (y + 1) * stride);
           const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
@@ -607,7 +610,21 @@ const DIST_SYM = new Int32Array(MAX_DIST + 1);
 const DIST_XB = new Int32Array(MAX_DIST + 1);
 for (let d = 1; d <= MAX_DIST; d++) { const [s, x] = distCode(d); DIST_SYM[d] = s; DIST_XB[d] = x; }
 
-const MAX_REC = 6;
+const MAX_REC = 8;
+
+// The match lengths the DP tries at a position whose longest match is
+// maxL: every length to 16, then each length symbol's first length,
+// then maxL itself. Ascending, so the record pointer only moves forward.
+const TRIED_LENS = [];
+for (let maxL = 0; maxL <= MAX_LEN; maxL++) {
+  const lens = [];
+  for (let l = 3; l <= Math.min(maxL, 16); l++) lens.push(l);
+  if (maxL > 16) {
+    for (const l of LEN_BASE) if (l > 16 && l < maxL) lens.push(l);
+    lens.push(maxL);
+  }
+  TRIED_LENS.push(lens);
+}
 
 // Find matches at every position, keeping up to MAX_REC non-dominated
 // (length, distance) records: the hash chain is walked nearest-first,
@@ -627,9 +644,11 @@ function findMatches(data) {
   // bytes; every read stays inside [0, n) by the maxLen bound below.
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   for (let i = 0; i + 2 < n; i++) {
-    const h = (((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]) * 2654435761 >>> 14) & (HASH_SIZE - 1);
+    const b0 = data[i], b1 = data[i + 1], b2 = data[i + 2];
+    const h = (((b0 << 16) | (b1 << 8) | b2) * 2654435761 >>> 14) & (HASH_SIZE - 1);
     let cand = head[h];
     let bestLen = 2;
+    let wantByte = data[i + 2];
     const base = i * MAX_REC;
     let rc = 0;
     const maxLen = Math.min(MAX_LEN, n - i);
@@ -637,7 +656,7 @@ function findMatches(data) {
     let chainLimit = MAX_CHAIN;
     while (cand >= 0 && i - cand <= MAX_DIST && chain < chainLimit) {
       // Quick reject: byte at bestLen must match.
-      if (data[cand + bestLen] === data[i + bestLen] && data[cand] === data[i] && data[cand + 1] === data[i + 1] && data[cand + 2] === data[i + 2]) {
+      if (data[cand + bestLen] === wantByte && data[cand] === b0 && data[cand + 1] === b1 && data[cand + 2] === b2) {
         let l = 3;
         // Extend four bytes at a time, then finish byte by byte.
         while (l + 4 <= maxLen) {
@@ -647,6 +666,7 @@ function findMatches(data) {
         while (l < maxLen && data[cand + l] === data[i + l]) l++;
         if (l > bestLen) {
           bestLen = l;
+          wantByte = data[i + l];
           if (rc < MAX_REC) {
             recLen[base + rc] = l;
             recDist[base + rc] = i - cand;
@@ -758,80 +778,71 @@ function adler32(data) {
 function tokenLen(t) { return t >= 0 ? 1 : ((-t - 1) / 32769) | 0; }
 function tokenDist(t) { return (-t - 1) % 32769; }
 
-// DP optimal parse given per-symbol bit costs. Returns the token list.
-// Each match length is priced by the cheapest distance cost among the
-// position's match records that reach it.
-function optimalParse(data, matches, litCost, distCost) {
-  const n = data.length;
-  const cost = new Float64Array(n + 1).fill(Infinity);
-  const from = new Int32Array(n + 1); // previous position
-  const tokLen = new Int32Array(n + 1); // match length used to reach i (0 = literal)
-  const tokDist = new Int32Array(n + 1);
+// DP optimal parse of data[start, end) given per-symbol bit costs.
+// Returns the token list. Each match length is priced by the cheapest
+// distance cost among the position's match records that reach it.
+// Matches may reach back before `start` (the records are global) but
+// never past `end`, so a block's tokens tile exactly its own span.
+function optimalParse(data, matches, litCost, distCost, start = 0, end = data.length) {
+  const m = end - start;
+  const cost = new Float64Array(m + 1).fill(Infinity);
+  const from = new Int32Array(m + 1); // previous position, relative to start
+  const tokLen = new Int32Array(m + 1); // match length used to reach i (0 = literal)
+  const tokDist = new Int32Array(m + 1);
   cost[0] = 0;
   const { recLen, recDist, recCount } = matches;
   // The length-symbol bit cost of every match length.
   const lenCost = new Float64Array(259);
   for (let l = 3; l <= 258; l++) lenCost[l] = litCost[LEN_SYM[l]] + LEN_XB[l];
-  const dcOf = (d) => distCost[DIST_SYM[d]] + DIST_XB[d];
+  // The full bit cost (symbol + extra bits) of every distance, so the
+  // inner loop is one table lookup per record.
+  const dcByDist = new Float64Array(MAX_DIST + 1);
+  for (let d = 1; d <= MAX_DIST; d++) dcByDist[d] = distCost[DIST_SYM[d]] + DIST_XB[d];
   // Scratch for one position's suffix-minimum record distance costs:
   // sufDc[r] / sufDist[r] are the cheapest distance cost (and its
   // distance) among records r..rc-1, which are exactly the records
   // reaching any length in (recLen[r-1], recLen[r]].
   const sufDc = new Float64Array(MAX_REC);
   const sufDist = new Int32Array(MAX_REC);
-  for (let i = 0; i < n; i++) {
-    const ci = cost[i];
+  for (let i = start; i < end; i++) {
+    const ci = cost[i - start];
     // Literal.
     const lc = ci + litCost[data[i]];
-    if (lc < cost[i + 1]) { cost[i + 1] = lc; from[i + 1] = i; tokLen[i + 1] = 0; }
+    if (lc < cost[i + 1 - start]) { cost[i + 1 - start] = lc; from[i + 1 - start] = i - start; tokLen[i + 1 - start] = 0; }
     // Matches: try every length to 16, then each length symbol's first
     // length, then the longest. Tried lengths increase, so a pointer
     // into the records (ascending length) only moves forward.
     const rc = recCount[i];
     if (rc === 0) continue;
     const base = i * MAX_REC;
-    const maxL = Math.min(recLen[base + rc - 1], n - i);
+    const maxL = Math.min(recLen[base + rc - 1], end - i);
     if (maxL < 3) continue;
     let runDc = Infinity;
     let runDist = 0;
     for (let r = rc - 1; r >= 0; r--) {
-      const dc = dcOf(recDist[base + r]);
+      const dc = dcByDist[recDist[base + r]];
       if (dc < runDc) { runDc = dc; runDist = recDist[base + r]; }
       sufDc[r] = runDc;
       sufDist[r] = runDist;
     }
     let rp = 0;
-    const lim = Math.min(maxL, 16);
-    for (let l = 3; l <= lim; l++) {
+    const tried = TRIED_LENS[maxL];
+    for (let ti = 0; ti < tried.length; ti++) {
+      const l = tried[ti];
       while (rp < rc && recLen[base + rp] < l) rp++;
       if (rp >= rc) break;
+      const j = i + l - start;
       const c = ci + lenCost[l] + sufDc[rp];
-      if (c < cost[i + l]) { cost[i + l] = c; from[i + l] = i; tokLen[i + l] = l; tokDist[i + l] = sufDist[rp]; }
-    }
-    if (maxL > 16) {
-      for (let s = 0; s < LEN_BASE.length; s++) {
-        const l = LEN_BASE[s];
-        if (l <= 16 || l >= maxL) continue;
-        while (rp < rc && recLen[base + rp] < l) rp++;
-        if (rp >= rc) break;
-        const c = ci + lenCost[l] + sufDc[rp];
-        if (c < cost[i + l]) { cost[i + l] = c; from[i + l] = i; tokLen[i + l] = l; tokDist[i + l] = sufDist[rp]; }
-      }
-      const l = maxL;
-      while (rp < rc && recLen[base + rp] < l) rp++;
-      if (rp < rc) {
-        const c = ci + lenCost[l] + sufDc[rp];
-        if (c < cost[i + l]) { cost[i + l] = c; from[i + l] = i; tokLen[i + l] = l; tokDist[i + l] = sufDist[rp]; }
-      }
+      if (c < cost[j]) { cost[j] = c; from[j] = i - start; tokLen[j] = l; tokDist[j] = sufDist[rp]; }
     }
   }
   // Backtrack.
   const rev = [];
-  let pos = n;
+  let pos = m;
   while (pos > 0) {
     const p = from[pos];
     const l = tokLen[pos];
-    if (l === 0) rev.push(data[p]);
+    if (l === 0) rev.push(data[start + p]);
     else rev.push(-(l * 32769 + tokDist[pos]) - 1);
     pos = p;
   }
@@ -943,26 +954,55 @@ function encodeBlock(bw, tokens, litLengths, distLengths, isFinal) {
   bw.huff(litCodes[256], litLengths[256]);
 }
 
-// Encode a token list as a complete zlib stream, in blocks of about
-// 256 KiB of input, each with its own Huffman tables.
-function encodeTokens(data, tokens) {
-  const bw = new BitWriter();
-  const blockBytes = 262144;
-  let start = 0;
+const BLOCK_BYTES = 262144;
+
+// Token-index block boundaries for a token stream: a block ends at the
+// first token that brings its input span to at least BLOCK_BYTES.
+function blockEnds(tokens) {
+  const ends = [];
   let acc = 0;
   for (let t = 0; t < tokens.length; t++) {
     acc += tokenLen(tokens[t]);
-    if (acc >= blockBytes && t + 1 < tokens.length) {
-      const slice = tokens.subarray(start, t + 1);
-      const f = countFreq(slice);
-      encodeBlock(bw, slice, huffmanLengths(f.litFreq, 15), huffmanLengths(f.distFreq, 15), false);
-      start = t + 1;
+    if (acc >= BLOCK_BYTES && t + 1 < tokens.length) {
+      ends.push(t + 1);
       acc = 0;
     }
   }
-  const last = tokens.subarray(start);
-  const lf = countFreq(last);
-  encodeBlock(bw, last, huffmanLengths(lf.litFreq, 15), huffmanLengths(lf.distFreq, 15), true);
+  ends.push(tokens.length);
+  return ends;
+}
+
+// Per-symbol bit costs from Huffman lengths; a symbol with no code
+// gets a large cost so the parse avoids it unless forced.
+function costsOf(lengths) {
+  const costs = new Float64Array(lengths.length);
+  for (let s = 0; s < lengths.length; s++) costs[s] = lengths[s] > 0 ? lengths[s] : 32;
+  return costs;
+}
+
+function concatTokens(parts) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Int32Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+// Encode a token list as a complete zlib stream, in the blocks `ends`
+// delimits (token indices), each with its own Huffman tables.
+function encodeTokens(data, tokens, ends = blockEnds(tokens)) {
+  const bw = new BitWriter();
+  let start = 0;
+  for (let b = 0; b < ends.length; b++) {
+    const slice = tokens.subarray(start, ends[b]);
+    const f = countFreq(slice);
+    encodeBlock(bw, slice, huffmanLengths(f.litFreq, 15), huffmanLengths(f.distFreq, 15), b === ends.length - 1);
+    start = ends[b];
+  }
   const deflated = bw.finish();
   const adler = adler32(data);
   const out = new Uint8Array(2 + deflated.length + 4);
@@ -977,26 +1017,62 @@ function encodeTokens(data, tokens) {
 
 function deflateOptimal(data, zlibLength) {
   const matches = findMatches(data);
-  // Price symbols by the Huffman lengths of a greedy parse, parse
-  // optimally under those prices, then re-price by the optimal parse's
-  // own Huffman lengths and parse again. Keep the smaller stream. The
-  // second parse is skipped when the first already loses to the zlib
-  // stream by more than the re-pricing can recover (about 1%).
+  // Price symbols by the Huffman lengths of a greedy parse and parse
+  // optimally under those prices. Then re-price block by block — the
+  // encoder writes each block with its own Huffman tables, so the
+  // parse that matters is priced by the block's own lengths — and
+  // parse each block again under its own prices, keeping the smaller
+  // stream each time. Later parses are skipped when the first already
+  // loses to the zlib stream by more than the re-pricing can recover
+  // (about 1%), and once a parse gains too little to pay for another.
   let tokens = greedyParse(data, matches);
   let best = null;
-  for (let iter = 0; iter < 2; iter++) {
-    const { litFreq, distFreq } = countFreq(tokens);
-    const litLengths0 = huffmanLengths(litFreq, 15);
-    const distLengths0 = huffmanLengths(distFreq, 15);
-    // Costs: code length in bits; symbols with length 0 get a big cost.
-    const litCost = new Float64Array(288);
-    for (let s = 0; s < 288; s++) litCost[s] = litLengths0[s] > 0 ? litLengths0[s] : 32;
-    const distCost = new Float64Array(32);
-    for (let s = 0; s < 32; s++) distCost[s] = distLengths0[s] > 0 ? distLengths0[s] : 32;
-    tokens = optimalParse(data, matches, litCost, distCost);
-    const stream = encodeTokens(data, tokens);
+  let prevStreamLen = Infinity;
+  for (let iter = 0; iter < 4; iter++) {
+    // Later parses cost a full DP pass over the raw and gain a
+    // shrinking fraction of the previous parse's gain, so they are
+    // spent only where the raw is small enough to afford them: the
+    // third parse up to RGB-sized raws, the fourth only on
+    // one-byte-per-pixel raws.
+    if (iter === 2 && data.length > 2800000) break;
+    if (iter === 3 && data.length > 1000000) break;
+    let ends;
+    if (iter === 0) {
+      const { litFreq, distFreq } = countFreq(tokens);
+      const litCost = costsOf(huffmanLengths(litFreq, 15));
+      const distCost = costsOf(huffmanLengths(distFreq, 15));
+      tokens = optimalParse(data, matches, litCost, distCost);
+      ends = blockEnds(tokens);
+    } else {
+      const prevEnds = blockEnds(tokens);
+      const parts = [];
+      ends = [];
+      let tokStart = 0;
+      let byteStart = 0;
+      let tokTotal = 0;
+      for (const tokEnd of prevEnds) {
+        const slice = tokens.subarray(tokStart, tokEnd);
+        let byteEnd = byteStart;
+        for (let t = 0; t < slice.length; t++) byteEnd += tokenLen(slice[t]);
+        const { litFreq, distFreq } = countFreq(slice);
+        const litCost = costsOf(huffmanLengths(litFreq, 15));
+        const distCost = costsOf(huffmanLengths(distFreq, 15));
+        const blockTokens = optimalParse(data, matches, litCost, distCost, byteStart, byteEnd);
+        parts.push(blockTokens);
+        tokTotal += blockTokens.length;
+        ends.push(tokTotal);
+        tokStart = tokEnd;
+        byteStart = byteEnd;
+      }
+      tokens = concatTokens(parts);
+    }
+    const stream = encodeTokens(data, tokens, ends);
     if (best === null || stream.length < best.length) best = stream;
     if (best.length * 1000 > zlibLength * 1015) break;
+    // A further parse only pays when the last one still gained real
+    // bytes; once the re-pricing has converged, stop.
+    if (prevStreamLen - stream.length < Math.max(24, stream.length >> 11)) break;
+    prevStreamLen = stream.length;
   }
   return best;
 }
@@ -1015,10 +1091,11 @@ const FINAL_SETTINGS = [
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
 ];
 // Which final settings each finalist (by screen rank) is re-deflated
-// under: the best gets the plain and the filtered strategy (the two
-// that win in practice; memLevel 9 never does), the rest the plain one.
-// Indices into FINAL_SETTINGS.
-const FINAL_PLAN = [[0, 2], [0], [0]];
+// under: the plain level-9 settings only. The filtered strategy and
+// memLevel 9 no longer earn their deflates: the optimal parse below
+// usually beats every zlib stream, and where it does not, the plain
+// settings are the ones that win. Indices into FINAL_SETTINGS.
+const FINAL_PLAN = [[0], [0], [0]];
 // Fixed filter 3 (Average) is left to the per-row choices, which can
 // still pick it row by row; as a whole-image fixed choice it does not
 // earn its screening deflate. Palette forms are screened with fewer
@@ -1109,6 +1186,9 @@ function squeeze(rgba, width, height) {
     // put it close to the leader; a distant third does not overtake at
     // level 9, and the deflate is spent on the optimal parse instead.
     if (i >= 2 && finalists[i].weight * 100 > finalists[0].weight * 103) continue;
+    // The second finalist likewise only earns its deflate when close:
+    // a screen gap over 1.5% does not close at level 9.
+    if (i === 1 && finalists[i].weight * 1000 > finalists[0].weight * 1015) continue;
     for (const s of FINAL_PLAN[i]) consider(finalists[i].form, finalists[i].raw, FINAL_SETTINGS[s]);
   }
 
