@@ -10,12 +10,16 @@
 //      most 256 colours, and/or a channel form (grey 0, grey+alpha 4, RGB 2
 //      or RGBA 6, with a tRNS key when one fully transparent value covers
 //      every non-opaque pixel).
-//   4. For each form, filter the rows several ways (each fixed filter 0..4,
-//      plus per-row choices by minimum signed sum, fewest distinct byte
-//      pairs, and lowest byte entropy) and weigh every result with a
-//      level-6 deflate, counting PLTE/tRNS chunk bytes in the weight.
-//   5. Deflate the three best filtered streams again at level 9 (a few
-//      fixed zlib settings) and keep the smallest stream overall.
+//   4. For each form, filter the rows several ways (fixed filters and
+//      per-row choices by minimum signed sum, fewest distinct byte pairs,
+//      and lowest byte entropy; palette forms with fewer choices) and
+//      weigh every result with a level-6 deflate, counting PLTE/tRNS
+//      chunk bytes in the weight.
+//   5. For the best forms, also build a brute-force filtering: every row
+//      tries all five filters and keeps the one whose trial deflates
+//      smallest after the bytes written before it.
+//   6. Deflate the best filtered streams again at level 9 (a few fixed
+//      zlib settings) and keep the smallest stream overall.
 // Everything is a fixed set of trials: no clock, no randomness, so two runs
 // write identical bytes.
 
@@ -287,7 +291,9 @@ function transparentKey(rgba, grey) {
 }
 
 // ---------------------------------------------------------------------------
-// Candidate forms. A form is { colourType, bpp, samples, plte, trns }.
+// Candidate forms. A form is { colourType, bpp, samples, plte, trns,
+// kind }; `kind` names how it was built ('palette-count',
+// 'palette-luminance' or 'channel') for the brute-force choice below.
 // ---------------------------------------------------------------------------
 
 // Palette form (type 3). Non-opaque entries come first (by alpha) so the
@@ -318,7 +324,7 @@ function paletteForm(rgba, colours, order) {
   const words = wordsOf(rgba);
   const indices = new Uint8Array(words.length);
   for (let i = 0; i < words.length; i++) indices[i] = indexOf.get(words[i]);
-  return { colourType: 3, bpp: 1, samples: indices, plte, trns };
+  return { colourType: 3, bpp: 1, samples: indices, plte, trns, kind: order === 'count' ? 'palette-count' : 'palette-luminance' };
 }
 
 // Channel form: the narrowest of grey / grey+alpha / RGB / RGBA that holds
@@ -335,7 +341,7 @@ function channelForm(rgba, opaque, grey) {
     if (key !== -1) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   if (colourType === 6) {
-    return { colourType, bpp: 4, samples: rgba, plte: null, trns };
+    return { colourType, bpp: 4, samples: rgba, plte: null, trns, kind: 'channel' };
   }
   const channels = colourType === 0 ? 1 : colourType === 4 ? 2 : 3;
   const pixels = rgba.length >>> 2;
@@ -352,7 +358,7 @@ function channelForm(rgba, opaque, grey) {
       out[s + 2] = rgba[d + 2];
     }
   }
-  return { colourType, bpp: channels, samples: out, plte: null, trns };
+  return { colourType, bpp: channels, samples: out, plte: null, trns, kind: 'channel' };
 }
 
 function formsFor(rgba) {
@@ -440,13 +446,23 @@ function entropyReward(row, histogram) {
   return reward;
 }
 
+// The brute-force choice's trial settings: a quick deflate of one row
+// (filter byte included) after the bytes already written, which stand in
+// for the dictionary the real stream will have at that point. Level 6
+// weighs the trials the way the screen weighs whole streams, and at one
+// row a trial it costs no more than a lower level.
+const BRUTE_SETTINGS = { level: 6, memLevel: 9 };
+const BRUTE_CONTEXT = 32768;
+
 // The raw scanline data of a form: each row behind its filter byte.
 // `choice` is a fixed filter type 0..4, or one of the per-row heuristics
-// 'minsum', 'pairs' or 'entropy' (the lower filter type wins a tie).
+// 'minsum', 'pairs', 'entropy' or 'brute' (the lower filter type wins a
+// tie).
 function buildRaw(samples, width, height, bpp, choice) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
   const trials = Array.from({ length: 5 }, () => new Uint8Array(stride));
+  const bruteTrial = new Uint8Array(stride + 1);
   const pairSeen = new Uint32Array(65536);
   const histogram = new Uint32Array(256);
   let stamp = 0;
@@ -457,6 +473,27 @@ function buildRaw(samples, width, height, bpp, choice) {
     if (typeof choice === 'number') {
       raw[at] = choice;
       filterRow(choice, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
+    } else if (choice === 'brute') {
+      // Weigh each filter by deflating its row (filter byte first) with
+      // the up-to-32 KiB already written as the dictionary.
+      const context = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
+      let bestType = 0;
+      let bestCost = Infinity;
+      for (let t = 0; t < 5; t++) {
+        filterRow(t, cur, prev, bpp, trials[t]);
+        bruteTrial[0] = t;
+        bruteTrial.set(trials[t], 1);
+        const cost = deflateSync(
+          bruteTrial,
+          context.length === 0 ? BRUTE_SETTINGS : { ...BRUTE_SETTINGS, dictionary: context },
+        ).length;
+        if (cost < bestCost) {
+          bestCost = cost;
+          bestType = t;
+        }
+      }
+      raw[at] = bestType;
+      raw.set(trials[bestType], at + 1);
     } else {
       let bestType = 0;
       let bestCost = Infinity;
@@ -479,9 +516,10 @@ function buildRaw(samples, width, height, bpp, choice) {
 }
 
 // ---------------------------------------------------------------------------
-// The squeeze: screen every (form, filter choice) at deflate level 6, then
-// re-deflate the two best raw streams at level 9 under a few fixed zlib
-// settings and keep the smallest stream overall.
+// The squeeze: screen every (form, filter choice) at deflate level 6, add
+// a brute-force filtering of the best forms, then re-deflate the best raw
+// streams at level 9 under a few fixed zlib settings and keep the
+// smallest stream overall.
 // ---------------------------------------------------------------------------
 
 const SCREEN_SETTINGS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
@@ -490,7 +528,25 @@ const FINAL_SETTINGS = [
   { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
 ];
-const FILTER_CHOICES = [0, 1, 2, 3, 4, 'minsum', 'pairs', 'entropy'];
+// Which final settings each finalist (by screen rank) is re-deflated
+// under: the best gets every setting, the next two the plain and the
+// filtered strategy (the two that win in practice), the rest the plain
+// one. Indices into FINAL_SETTINGS.
+const FINAL_PLAN = [[0, 1, 2], [0, 2], [0, 2], [0]];
+// Fixed filter 3 (Average) is left to the per-row choices, which can
+// still pick it row by row; as a whole-image fixed choice it does not
+// earn its screening deflate. Palette forms are screened with fewer
+// choices: index residuals are rarely smooth, so the fixed Sub/Up/Paeth
+// choices do not earn theirs there either.
+const CHOICES_BY_KIND = {
+  'palette-count': [0, 'minsum', 'pairs'],
+  'palette-luminance': [0, 'minsum', 'pairs', 'entropy'],
+  channel: [0, 1, 2, 4, 'minsum', 'pairs', 'entropy'],
+};
+// How many screened streams reach the final, and how many distinct forms
+// among them also get a brute-force filtering.
+const FINALIST_COUNT = 4;
+const BRUTE_FORMS = 2;
 
 // Bytes a form's PLTE/tRNS chunks add around the IDAT stream (12 bytes of
 // length, type and CRC per chunk). IHDR/IEND/IDAT overhead is constant.
@@ -502,23 +558,38 @@ function sideChunkBytes(form) {
 }
 
 function squeeze(rgba, width, height) {
-  // Screen: keep the best three (form, raw) pairs by level-6 weight.
+  // Screen: keep the best few (form, raw) pairs by level-6 weight.
   const finalists = [];
+  const offer = (form, raw, stream) => {
+    finalists.push({ form, raw, stream, weight: stream.length + sideChunkBytes(form) });
+    finalists.sort((a, b) => a.weight - b.weight);
+    if (finalists.length > FINALIST_COUNT) finalists.pop();
+  };
   for (const form of formsFor(rgba)) {
-    const side = sideChunkBytes(form);
-    for (const choice of FILTER_CHOICES) {
+    for (const choice of CHOICES_BY_KIND[form.kind]) {
       const raw = buildRaw(form.samples, width, height, form.bpp, choice);
-      const stream = deflateSync(raw, SCREEN_SETTINGS);
-      const weight = stream.length + side;
-      finalists.push({ form, raw, stream, weight });
-      finalists.sort((a, b) => a.weight - b.weight);
-      if (finalists.length > 3) finalists.pop();
+      offer(form, raw, deflateSync(raw, SCREEN_SETTINGS));
     }
   }
 
-  // Final: the smallest level-9 stream of the best raw under every final
-  // setting, and of each other finalist's raw at the plain level-9 setting;
-  // never worse than the screened streams.
+  // Brute force: the best distinct forms among the finalists also get a
+  // brute-force filtering, weighed the same way. A count-ordered palette
+  // is skipped: its indices jump between unrelated colours, so a per-row
+  // filter choice on them does not pay for its trials (the luminance
+  // ordering, whose neighbours are close, is brute-forced instead).
+  const bruteForms = [];
+  for (const f of finalists) {
+    if (f.form.kind === 'palette-count') continue;
+    if (!bruteForms.includes(f.form)) bruteForms.push(f.form);
+    if (bruteForms.length === BRUTE_FORMS) break;
+  }
+  for (const form of bruteForms) {
+    const raw = buildRaw(form.samples, width, height, form.bpp, 'brute');
+    offer(form, raw, deflateSync(raw, SCREEN_SETTINGS));
+  }
+
+  // Final: re-deflate each finalist's raw at level 9 under the settings
+  // FINAL_PLAN assigns its rank; never worse than the screened streams.
   const best = finalists[0];
   let winner = { form: best.form, stream: best.stream, weight: best.weight };
   const consider = (form, raw, settings) => {
@@ -526,9 +597,8 @@ function squeeze(rgba, width, height) {
     const weight = stream.length + sideChunkBytes(form);
     if (weight < winner.weight) winner = { form, stream, weight };
   };
-  for (const settings of FINAL_SETTINGS) consider(best.form, best.raw, settings);
-  for (let i = 1; i < finalists.length; i++) {
-    consider(finalists[i].form, finalists[i].raw, FINAL_SETTINGS[0]);
+  for (let i = 0; i < finalists.length; i++) {
+    for (const s of FINAL_PLAN[i]) consider(finalists[i].form, finalists[i].raw, FINAL_SETTINGS[s]);
   }
 
   return assemblePng(width, height, winner.form, new Uint8Array(winner.stream));
